@@ -1,31 +1,17 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 
-const mockSession = {
-  user: { id: '1', email: 'admin@thunderoll.com', name: 'Admin User', role: 'admin' },
-  accessToken: 'mock-jwt-token',
-  expires: new Date(Date.now() + 86400000).toISOString(),
-};
+import { E2E_BACKEND_URL, createSessionCookie, sessionCookieName } from './session';
 
-const mockDashboard = {
-  total_units: 42, available_units: 30, sold_units: 8, in_transit_units: 4,
-  inventory_by_location: [{ location: 'Bodega Central', count: 25 }],
-  sales_by_month: [{ month: '2025-05', count: 3 }],
-  recent_transfers: [], recent_imports: [],
-};
-
-const mockUnits = [
-  { id: 1, brand: 'Honda', model: 'PCX', engine_number: 'ENG001', status: 'AVAILABLE', location_name: 'Bodega Central' },
-  { id: 2, brand: 'Yamaha', model: 'NMAX', engine_number: 'ENG002', status: 'SOLD', location_name: 'Sucursal Norte' },
-];
-
-async function setupMocks(page: any) {
-  await page.route('**/api/auth/session', r => r.fulfill({ json: mockSession }));
-  await page.route('**/api/auth/csrf', r => r.fulfill({ json: { csrfToken: 'x' } }));
-  await page.route('**/api/auth/signout', r => r.fulfill({ json: { url: '/login' } }));
-  await page.route('**/api/v1/reports/dashboard', r => r.fulfill({ json: mockDashboard }));
-  await page.route('**/api/v1/units/**', r => r.fulfill({ json: mockUnits }));
-  await page.route('**/api/v1/locations/', r => r.fulfill({ json: [{ id: 1, name: 'Bodega Central' }] }));
-  await page.route('**/api/v1/user/', r => r.fulfill({ json: [{ id: 1, email: 'a@t.com', first_name: 'A', last_name: 'U', role: 'admin', is_active: true }] }));
+/**
+ * The session is a REAL NextAuth session cookie: the middleware (server
+ * side) and the API proxy read it, so mocking `/api/auth/session` in the
+ * browser is not enough any more.
+ */
+async function signIn(page: Page, role: 'admin' | 'manager' | 'operator' = 'admin') {
+  const value = await createSessionCookie({ role });
+  await page.context().addCookies([
+    { name: sessionCookieName(), value, domain: 'localhost', path: '/' },
+  ]);
 }
 
 test.describe('Auth', () => {
@@ -43,18 +29,31 @@ test.describe('Auth', () => {
 
   test('protected route redirects to login', async ({ page }) => {
     await page.goto('/units');
-    await page.waitForURL('/login');
+    // The middleware answers 307 with the callbackUrl, so the user lands
+    // back where they were after signing in.
+    await page.waitForURL(/\/login\?callbackUrl=/);
+    await expect(page.locator('h2')).toContainText('Iniciar Sesión');
   });
 });
 
 test.describe('Authenticated', () => {
   test.beforeEach(async ({ page }) => {
-    await setupMocks(page);
+    await signIn(page, 'admin');
     await page.goto('/');
   });
 
   test('dashboard loads', async ({ page }) => {
     await expect(page.locator('h1')).toContainText('Dashboard');
+  });
+
+  test('dashboard renders the counts the API returned', async ({ page }) => {
+    // Asserting only the heading proved nothing: with a stale mock the page
+    // rendered zeros and the test still passed. These check the numbers the
+    // dashboard actually shows.
+    await expect(page.getByText('Total de Unidades').first().locator('..')).toContainText('42');
+    await expect(page.getByText('Disponibles').first().locator('..')).toContainText('30');
+    await expect(page.getByText('Vendidas').first().locator('..')).toContainText('8');
+    await expect(page.getByText('En Tránsito').first().locator('..')).toContainText('4');
   });
 
   test('nav links visible', async ({ page }) => {
@@ -70,6 +69,11 @@ test.describe('Authenticated', () => {
     await page.getByText('Unidades').first().click();
     await page.waitForURL('/units');
     await expect(page.locator('h1')).toContainText('Unidades');
+    // The data has to arrive too: a proxy that loses the trailing slash
+    // would answer 404 and the table would stay empty.
+    await expect(page.getByText('Honda')).toBeVisible();
+    await expect(page.getByText('PCX')).toBeVisible();
+    await expect(page.getByText('Unidades (2)')).toBeVisible();
   });
 
   test('navigates to Imports', async ({ page }) => {
@@ -90,5 +94,64 @@ test.describe('Authenticated', () => {
   test('navigates to Settings', async ({ page }) => {
     await page.getByText('Configuración').first().click();
     await page.waitForURL('/settings');
+  });
+});
+
+test.describe('The token never reaches the browser', () => {
+  test.beforeEach(async ({ page }) => {
+    await signIn(page, 'admin');
+  });
+
+  test('the session does not carry the access token', async ({ page }) => {
+    const response = await page.request.get('/api/auth/session');
+    const session = await response.json();
+
+    expect(session.user.role).toBe('admin');
+    expect(session.accessToken).toBeUndefined();
+    expect(session.accessTokenExpiresAt).toBeUndefined();
+  });
+
+  test('the proxy forwards the credential to the backend', async ({ page }) => {
+    await page.goto('/');
+    await expect(page.getByText('Total de Unidades').first().locator('..')).toContainText('42');
+
+    // The backend records what it received: the credential arrives there,
+    // even though the browser never saw it.
+    const received = await (await page.request.get(`${E2E_BACKEND_URL}/__mock/requests`)).json();
+    const apiCalls = received.filter((entry: { path: string }) =>
+      entry.path.startsWith('/api/v1/'),
+    );
+
+    expect(apiCalls.length).toBeGreaterThan(0);
+    expect(apiCalls.every((entry: { hasAuthorization: boolean }) => entry.hasAuthorization)).toBe(
+      true,
+    );
+    expect(apiCalls[0].authorizationScheme).toBe('Bearer');
+  });
+});
+
+test.describe('Role gates in the middleware', () => {
+  test('an admin can open the reports section', async ({ page }) => {
+    await signIn(page, 'admin');
+    await page.goto('/reports');
+    await expect(page.locator('h1')).toContainText('Reportes');
+  });
+
+  test('an operator is sent away from the reports section', async ({ page }) => {
+    await signIn(page, 'operator');
+    await page.goto('/reports');
+    await page.waitForURL(/\/units/);
+  });
+
+  test('an operator is sent away from the imports section', async ({ page }) => {
+    await signIn(page, 'operator');
+    await page.goto('/imports');
+    await page.waitForURL(/\/units/);
+  });
+
+  test('an operator can open the units section', async ({ page }) => {
+    await signIn(page, 'operator');
+    await page.goto('/units');
+    await expect(page.locator('h1')).toContainText('Gestión de Unidades');
   });
 });

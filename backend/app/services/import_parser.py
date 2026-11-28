@@ -20,14 +20,32 @@ from __future__ import annotations
 import io
 import numbers
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Iterator, Optional, Union
+from pathlib import Path
+from typing import Any
 
 import pandas as pd
 
-# Source can be a filesystem path or the raw bytes of an uploaded file.
-Source = Union[str, bytes]
+from app.services.upload_service import (
+    TooManyRowsError,
+    TooManySheetsError,
+    UnreadableFileError,
+    max_rows_per_sheet,
+    max_sheets,
+)
 
+# Source can be a filesystem path or the raw bytes of an uploaded file.
+Source = str | bytes | Path
+
+# Filas que se leen por encima del límite de filas por hoja.
+#
+# El margen cubre dos cosas: una fila para el encabezado y un par más para
+# poder distinguir "la hoja termina aquí" de "la hoja se truncó". Si la
+# lectura se saturó (llegó al tope) puede haber filas que no se leyeron, así
+# que la hoja se rechaza en vez de importarse truncada.
+ROWS_READ_SLACK = 3
 # Minimal keyword set used only to tell a header row apart from a data row.
 # The full multilingual synonym -> canonical-field mapping lands in TR-04b;
 # here we just need enough signal to locate (or rule out) a header row.
@@ -89,8 +107,8 @@ class ParseIssue:
 
     level: str  # "info" | "warning" | "error"
     message: str
-    sheet: Optional[str] = None
-    row: Optional[int] = None
+    sheet: str | None = None
+    row: int | None = None
 
 
 @dataclass
@@ -102,9 +120,9 @@ class ParsedTable:
     values are returned as-is; type normalization is TR-04d.
     """
 
-    sheet: Optional[str]
+    sheet: str | None
     has_header: bool
-    header_row: Optional[int]
+    header_row: int | None
     columns: list[str]
     rows: list[dict[str, Any]]
     # canonical field (frame/motor/color/model) -> resolved column name.
@@ -121,7 +139,7 @@ class SheetRow:
     persistence) can use it as the model when the file has no model column.
     """
 
-    sheet: Optional[str]
+    sheet: str | None
     has_header: bool
     field_map: dict[str, str]
     values: dict[str, Any]
@@ -180,7 +198,7 @@ def _ffill_column(rows: list[dict[str, Any]], col: str) -> None:
 
 
 def apply_manual_mapping(
-    result: "WorkbookParseResult", column_to_field: dict[str, str]
+    result: WorkbookParseResult, column_to_field: dict[str, str]
 ) -> list[ParseIssue]:
     """Override the auto-detected mapping with a user-confirmed one (TR-07).
 
@@ -191,7 +209,9 @@ def apply_manual_mapping(
     fields are re-filled so a newly mapped ``model`` column propagates its merged
     cells.
     """
-    cleaned = {col: fld for col, fld in column_to_field.items() if fld in CANONICAL_FIELDS}
+    cleaned = {
+        col: fld for col, fld in column_to_field.items() if fld in CANONICAL_FIELDS
+    }
     issues: list[ParseIssue] = []
     if not cleaned:
         return issues
@@ -297,7 +317,7 @@ def normalize_id_value(value: Any) -> str:
     return str(value).strip()
 
 
-def resolve_field(label: Any) -> Optional[str]:
+def resolve_field(label: Any) -> str | None:
     """Resolve a single column label to a canonical field, or ``None``.
 
     A label maps to the first canonical field (in ``FIELD_SYNONYMS`` order)
@@ -313,7 +333,7 @@ def resolve_field(label: Any) -> Optional[str]:
 
 
 def resolve_columns(
-    columns: list[str], sheet_name: Optional[str] = None
+    columns: list[str], sheet_name: str | None = None
 ) -> tuple[dict[str, str], list[ParseIssue]]:
     """Map a list of column names to canonical fields.
 
@@ -345,7 +365,7 @@ def resolve_columns(
 
 def detect_header_row(
     raw: pd.DataFrame, max_scan: int = _MAX_HEADER_SCAN
-) -> Optional[int]:
+) -> int | None:
     """Heuristically locate the header row in a header-less DataFrame.
 
     The DataFrame must be read with ``header=None`` so every spreadsheet row is
@@ -363,7 +383,7 @@ def detect_header_row(
     return None
 
 
-def _column_names(header_values: Optional[list[Any]], width: int) -> list[str]:
+def _column_names(header_values: list[Any] | None, width: int) -> list[str]:
     """Build column names from a header row, falling back to positional names.
 
     Blank/duplicate header labels are replaced/disambiguated with positional
@@ -386,7 +406,7 @@ def _column_names(header_values: Optional[list[Any]], width: int) -> list[str]:
     return names
 
 
-def parse_sheet(raw: pd.DataFrame, sheet_name: Optional[str] = None) -> ParsedTable:
+def parse_sheet(raw: pd.DataFrame, sheet_name: str | None = None) -> ParsedTable:
     """Parse a single raw sheet (read with ``header=None``) into a ParsedTable."""
     issues: list[ParseIssue] = []
     width = raw.shape[1]
@@ -419,7 +439,9 @@ def parse_sheet(raw: pd.DataFrame, sheet_name: Optional[str] = None) -> ParsedTa
 
     # Drop fully-empty rows up front so they cannot receive a forward-filled
     # value (a blank row is not a merged cell, it is simply not a unit).
-    data = data[~data.apply(lambda r: all(_is_blank(v) for v in r.tolist()), axis=1)].copy()
+    data = data[
+        ~data.apply(lambda r: all(_is_blank(v) for v in r.tolist()), axis=1)
+    ].copy()
 
     # Forward-fill descriptive columns held in merged cells (e.g. a model that
     # only appears in the first row of its block). Never identifier columns.
@@ -475,24 +497,134 @@ def parse_sheet(raw: pd.DataFrame, sheet_name: Optional[str] = None) -> ParsedTa
     )
 
 
+def _source_bytes(source: Source) -> bytes:
+    """Return the raw bytes of ``source`` (bytes or a path on disk)."""
+    if isinstance(source, bytes):
+        return source
+    with open(source, "rb") as handle:
+        return handle.read()
+
+
+@contextmanager
+def _binary_stream(source: Source):
+    """Open ``source`` as a fresh binary stream (a new one on every call)."""
+    if isinstance(source, bytes):
+        yield io.BytesIO(source)
+    else:
+        with open(source, "rb") as handle:
+            yield handle
+
+
+def decode_csv_bytes(data: bytes) -> str:
+    """Decode CSV bytes the way Excel writes them.
+
+    Excel in Spanish saves CSVs as ``cp1252`` and often adds a UTF-8 BOM.
+    ``utf-8-sig`` strips the BOM when there is one and leaves BOM-less files
+    untouched, so the first header is not corrupted; if the bytes are not
+    valid UTF-8 we fall back to ``cp1252`` (the Spanish Excel default) and
+    finally to ``latin-1``, which never fails and keeps the file readable.
+    """
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        pass
+    try:
+        return data.decode("cp1252")
+    except UnicodeDecodeError:
+        pass
+    return data.decode("latin-1")
+
+
+# Separators tried when reading a CSV, in order. Excel in Spanish exports with
+# ";", so a file that only yields one column with "," is retried with the
+# others before giving up.
+CSV_SEPARATORS: tuple[str, ...] = (",", ";", "\t", "|")
+
+
+def _read_csv_frame(data: bytes, max_rows: int) -> pd.DataFrame:
+    """Read a CSV into a raw (header-less) DataFrame, guessing the separator."""
+    text = decode_csv_bytes(data)
+    fallback: pd.DataFrame | None = None
+    for separator in CSV_SEPARATORS:
+        try:
+            frame = pd.read_csv(
+                io.StringIO(text),
+                header=None,
+                dtype=object,
+                sep=separator,
+                nrows=max_rows + ROWS_READ_SLACK,
+            )
+        except ValueError:
+            # ParserError/EmptyDataError: this separator does not fit the file.
+            continue
+        if fallback is None:
+            fallback = frame
+        if frame.shape[1] > 1:
+            return frame
+    if fallback is None:
+        raise UnreadableFileError(
+            "No se pudo leer el archivo CSV. Revisa que no esté vacío ni corrupto."
+        )
+    return fallback
+
+
+def _list_excel_sheet_names(source: Source, filename: str) -> list[str]:
+    """Return the sheet names of an Excel file without loading the data.
+
+    The count is checked *before* reading any cell, so a workbook with a
+    crazy number of sheets cannot exhaust the memory first.
+    """
+    engine = excel_engine_for(filename)
+    if engine == "xlrd":
+        import xlrd
+
+        book = xlrd.open_workbook(file_contents=_source_bytes(source), on_demand=True)
+        try:
+            return list(book.sheet_names())
+        finally:
+            book.release_resources()
+
+    import openpyxl
+
+    with _binary_stream(source) as stream:
+        workbook = openpyxl.load_workbook(stream, read_only=True, data_only=True)
+        try:
+            return list(workbook.sheetnames)
+        finally:
+            workbook.close()
+
+
 def _read_raw_sheets(source: Source, filename: str) -> dict[str, pd.DataFrame]:
     """Read every sheet of a file as raw (header-less) DataFrames.
 
     CSV files are exposed as a single pseudo-sheet named ``"csv"``.
+
+    The sheet count and the number of rows per sheet are capped: an oversized
+    file is rejected with a typed error instead of being loaded whole.
     """
     lower = filename.lower()
-    if lower.endswith(".csv"):
-        buf = io.StringIO(source.decode("utf-8")) if isinstance(source, bytes) else source
-        return {"csv": pd.read_csv(buf, header=None, dtype=object)}
+    max_rows = max_rows_per_sheet()
 
-    excel_source: Any = io.BytesIO(source) if isinstance(source, bytes) else source
-    sheets = pd.read_excel(
-        excel_source,
-        engine=excel_engine_for(filename),
-        sheet_name=None,
-        header=None,
-        dtype=object,
-    )
+    if lower.endswith(".csv"):
+        return {"csv": _read_csv_frame(_source_bytes(source), max_rows)}
+
+    names = _list_excel_sheet_names(source, filename)
+    sheet_limit = max_sheets()
+    if len(names) > sheet_limit:
+        raise TooManySheetsError(len(names), sheet_limit)
+
+    # `nrows` deja margen para el encabezado y para detectar que la hoja se
+    # truncó; una hoja con más filas de las permitidas se rechaza después de
+    # parsearla (ver `parse_workbook`).
+    with _binary_stream(source) as stream:
+        sheets = pd.read_excel(
+            stream,
+            engine=excel_engine_for(filename),
+            sheet_name=None,
+            header=None,
+            dtype=object,
+            nrows=max_rows + ROWS_READ_SLACK,
+        )
     return sheets
 
 
@@ -503,9 +635,14 @@ def parse_workbook(source: Source, filename: str) -> WorkbookParseResult:
     with an info issue. Each surviving sheet keeps its name as ``ParsedTable.sheet``
     so the origin is available to downstream model resolution (TR-05). Use
     ``WorkbookParseResult.iter_rows()`` for a flattened, origin-tagged view.
+
+    A file with too many rows in a sheet or too many sheets is rejected with a
+    typed error (``TooManyRowsError`` / ``TooManySheetsError``) instead of being
+    loaded whole.
     """
     result = WorkbookParseResult()
     raw_sheets = _read_raw_sheets(source, filename)
+    row_limit = max_rows_per_sheet()
 
     for sheet_name, raw in raw_sheets.items():
         if raw is None or raw.empty:
@@ -518,6 +655,11 @@ def parse_workbook(source: Source, filename: str) -> WorkbookParseResult:
             )
             continue
         table = parse_sheet(raw, sheet_name=sheet_name)
+        # The sheet is rejected if it has more data rows than allowed, but also
+        # if the read hit the cap: in that case there may be rows we never
+        # saw, and importing the file would silently drop them.
+        if len(raw) >= row_limit + ROWS_READ_SLACK or len(table.rows) > row_limit:
+            raise TooManyRowsError(sheet_name, row_limit)
         if not table.rows:
             # A sheet with only blank rows (or a header and no data) carries no
             # units; treat it like an empty sheet so it is not processed.

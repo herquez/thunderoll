@@ -1,7 +1,7 @@
 
 'use client';
 
-import { sessionAwareFetch } from '@/lib/api';
+import { API_BASE, apiFetch, ApiError, sessionAwareFetch } from '@/lib/api';
 import { useState, useEffect, Suspense } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -9,14 +9,13 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { Plus, Filter, ChevronLeft, ChevronRight } from 'lucide-react';
+import { Plus, Filter, ChevronLeft, ChevronRight, Trash2 } from 'lucide-react';
 import Link from 'next/link';
 import { useSession } from 'next-auth/react';
 import { useSearchParams } from 'next/navigation';
 import { ErrorState, LoadingState, EmptyState } from '@/components/ui/states';
 import { useAuth } from '@/lib/auth';
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
 const PAGE_SIZE = 20;
 
 interface Unit {
@@ -80,7 +79,7 @@ const colorLabels: Record<string, string> = {
 
 function UnitsPageContent() {
   const { data: session } = useSession();
-  const { manageUnits } = useAuth();
+  const { manageUnits, deleteUnit } = useAuth();
   const searchParams = useSearchParams();
   const [units, setUnits] = useState<Unit[]>([]);
   const [totalCount, setTotalCount] = useState(0);
@@ -105,20 +104,15 @@ function UnitsPageContent() {
   }, [searchTerm, statusFilter, locationFilter]);
 
   useEffect(() => {
-    const token = (session as any)?.accessToken;
-    if (!token) return;
+    if (!session) return;
 
-    sessionAwareFetch(`${API_URL}/api/v1/locations/`, {
-      headers: { 'Authorization': `Bearer ${token}` },
-    })
-      .then((res) => (res.ok ? res.json() : []))
+    apiFetch<Location[]>('/api/v1/locations/')
       .then(setLocations)
       .catch((err) => console.error('Error fetching locations:', err));
   }, [session]);
 
   const fetchUnits = async () => {
-    const token = (session as any)?.accessToken;
-    if (!token) return;
+    if (!session) return;
 
     setLoading(true);
     setError(null);
@@ -131,15 +125,14 @@ function UnitsPageContent() {
       if (statusFilter !== 'all') params.set('status', statusFilter);
       if (locationFilter !== 'all') params.set('location_id', locationFilter);
 
-      const res = await sessionAwareFetch(`${API_URL}/api/v1/units/?${params.toString()}`, {
-        headers: { 'Authorization': `Bearer ${token}` },
-      });
+      // The total count travels in a header, so this call needs the raw Response.
+      const res = await sessionAwareFetch(`${API_BASE}/api/v1/units/?${params.toString()}`);
 
       if (!res.ok) {
         throw new Error('No se pudieron cargar las unidades');
       }
 
-      const data = await res.json();
+      const data = (await res.json()) as Unit[];
       setUnits(data);
       setTotalCount(Number(res.headers.get('X-Total-Count') ?? data.length));
     } catch (err) {
@@ -154,6 +147,26 @@ function UnitsPageContent() {
     fetchUnits();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session, page, searchTerm, statusFilter, locationFilter]);
+
+  // Deleting a unit is admin-only on the API (DELETE /units/{id}), so the
+  // button only shows up for that role.
+  const handleDeleteUnit = async (unitId: number) => {
+    if (!confirm('¿Seguro que deseas eliminar esta unidad? Esta acción no se puede deshacer.')) return;
+    if (!session) return;
+
+    try {
+      await apiFetch<unknown>(`/api/v1/units/${unitId}`, { method: 'DELETE' });
+      setUnits(prev => prev.filter(u => u.id !== unitId));
+      setTotalCount(prev => Math.max(0, prev - 1));
+    } catch (err) {
+      console.error('Error deleting unit:', err);
+      if (err instanceof ApiError) {
+        setError(typeof err.detail === 'string' ? err.detail : 'Error eliminando unidad');
+      } else {
+        setError('Error de conexión');
+      }
+    }
+  };
 
   const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
   const rangeStart = totalCount === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
@@ -294,9 +307,21 @@ function UnitsPageContent() {
                       </TableCell>
                       <TableCell>{unit.current_location?.name || '-'}</TableCell>
                       <TableCell>
-                        <Link href={`/units/${unit.id}`}>
-                          <Button variant="outline" size="sm">Ver Detalle</Button>
-                        </Link>
+                        <div className="flex items-center gap-2">
+                          <Link href={`/units/${unit.id}`}>
+                            <Button variant="outline" size="sm">Ver Detalle</Button>
+                          </Link>
+                          {deleteUnit && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              aria-label={`Eliminar unidad ${unit.id}`}
+                              onClick={() => handleDeleteUnit(unit.id)}
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </Button>
+                          )}
+                        </div>
                       </TableCell>
                     </TableRow>
                   ))}

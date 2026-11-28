@@ -1,7 +1,7 @@
 
 'use client';
 
-import { sessionAwareFetch } from '@/lib/api';
+import { apiFetch, ApiError } from '@/lib/api';
 import { useState, useEffect } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -18,12 +18,9 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import { Plus, Edit, Trash2, MapPin } from 'lucide-react';
+import { Plus, Edit, Trash2, MapPin, KeyRound } from 'lucide-react';
 import { useSession } from 'next-auth/react';
-import { useRouter } from 'next/navigation';
 import { useAuth } from '@/lib/auth';
-
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
 
 interface Location {
   id: number;
@@ -60,16 +57,16 @@ const emptyEditUser = {
   last_name: '',
   role: 'operator',
   is_active: 'true',
+  password: '',
 };
 
 export default function SettingsPage() {
   const { data: session } = useSession();
-  const { manageUsers, isAdmin } = useAuth();
-  const router = useRouter();
+  const { manageUsers, isAdmin, deleteLocation } = useAuth();
   const [locations, setLocations] = useState<Location[]>([]);
   const [users, setUsers] = useState<User[]>([]);
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState<'locations' | 'users'>('locations');
+  const [activeTab, setActiveTab] = useState<'locations' | 'users' | 'account'>('locations');
   const [showNewLocation, setShowNewLocation] = useState(false);
   const [newLocation, setNewLocation] = useState({ name: '', address: '' });
   const [editingLocation, setEditingLocation] = useState<number | null>(null);
@@ -85,12 +82,23 @@ export default function SettingsPage() {
   const [editUserSaving, setEditUserSaving] = useState(false);
   const [editUserError, setEditUserError] = useState<string | null>(null);
   const [userActionError, setUserActionError] = useState<string | null>(null);
+  const [passwordForm, setPasswordForm] = useState({
+    current_password: '',
+    new_password: '',
+    confirm_password: '',
+  });
+  const [passwordSaving, setPasswordSaving] = useState(false);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [passwordChanged, setPasswordChanged] = useState(false);
 
+  // Operators have no access to locations or user management, but every role
+  // must be able to change its own password: that is the only way out of a
+  // compromised or forgotten credential without an admin.
   useEffect(() => {
     if (session && !manageUsers) {
-      router.replace('/');
+      setActiveTab('account');
     }
-  }, [session, manageUsers, router]);
+  }, [session, manageUsers]);
 
   const mapDeleteLocationErrorToSpanish = (detail: string): string => {
     const match = detail.match(/^Cannot delete: there (?:is|are) (\d+) units? at this location$/);
@@ -103,24 +111,22 @@ export default function SettingsPage() {
 
   useEffect(() => {
     const fetchData = async () => {
-      const token = (session as any)?.accessToken;
-      if (!token) return;
+      if (!session) return;
 
       try {
-        const [locRes, usersRes] = await Promise.all([
-          sessionAwareFetch(`${API_URL}/api/v1/locations/`, {
-            headers: { 'Authorization': `Bearer ${token}` },
-          }),
-          sessionAwareFetch(`${API_URL}/api/v1/user/`, {
-            headers: { 'Authorization': `Bearer ${token}` },
-          }),
+        // Operators cannot list users (403): only fetch what the role allows.
+        const [locationsData, usersData] = await Promise.all([
+          apiFetch<Location[]>('/api/v1/locations/').catch(() => null),
+          manageUsers
+            ? apiFetch<User[]>('/api/v1/user/').catch(() => null)
+            : Promise.resolve(null),
         ]);
 
-        if (locRes.ok) {
-          setLocations(await locRes.json());
+        if (locationsData) {
+          setLocations(locationsData);
         }
-        if (usersRes.ok) {
-          setUsers(await usersRes.json());
+        if (usersData) {
+          setUsers(usersData);
         }
       } catch (err) {
         console.error('Error fetching settings data:', err);
@@ -130,120 +136,136 @@ export default function SettingsPage() {
     };
 
     fetchData();
-  }, [session]);
+  }, [session, manageUsers]);
 
   const handleCreateLocation = async (e: React.FormEvent) => {
     e.preventDefault();
-    const token = (session as any)?.accessToken;
-    if (!token) return;
+    if (!session) return;
 
     try {
-      const res = await sessionAwareFetch(`${API_URL}/api/v1/locations/`, {
+      const created = await apiFetch<Location>('/api/v1/locations/', {
         method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
+        json: {
           name: newLocation.name,
           address: newLocation.address || null,
-        }),
+        },
       });
-
-      if (res.ok) {
-        const created = await res.json();
-        setLocations(prev => [...prev, created]);
-        setShowNewLocation(false);
-        setNewLocation({ name: '', address: '' });
-      }
+      setLocations(prev => [...prev, created]);
+      setShowNewLocation(false);
+      setNewLocation({ name: '', address: '' });
     } catch (err) {
       console.error('Error creating location:', err);
     }
   };
 
   const handleEditLocation = async (locationId: number) => {
-    const token = (session as any)?.accessToken;
-    if (!token) return;
+    if (!session) return;
     setEditSaving(true);
     setLocationError(null);
     try {
-      const res = await sessionAwareFetch(`${API_URL}/api/v1/locations/${locationId}`, {
+      const updated = await apiFetch<Location>(`/api/v1/locations/${locationId}`, {
         method: 'PUT',
-        headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        json: {
           name: editForm.name || undefined,
           address: editForm.address || null,
-        }),
+        },
       });
-      if (res.ok) {
-        const updated = await res.json();
-        setLocations(prev => prev.map(l => l.id === locationId ? updated : l));
-        setEditingLocation(null);
-      } else {
-        const err = await res.json();
+      setLocations(prev => prev.map(l => l.id === locationId ? updated : l));
+      setEditingLocation(null);
+    } catch (err) {
+      if (err instanceof ApiError) {
         setLocationError(typeof err.detail === 'string' ? err.detail : 'Error actualizando ubicación');
+      } else {
+        setLocationError('Error de conexión');
       }
-    } catch { setLocationError('Error de conexión'); }
-    finally { setEditSaving(false); }
+    } finally { setEditSaving(false); }
   };
 
   const handleDeleteLocation = async (locationId: number) => {
     if (!confirm('¿Seguro que deseas eliminar esta ubicación? Solo se puede eliminar si no tiene unidades asignadas.')) return;
-    const token = (session as any)?.accessToken;
-    if (!token) return;
+    if (!session) return;
     setLocationError(null);
 
     try {
-      const res = await sessionAwareFetch(`${API_URL}/api/v1/locations/${locationId}`, {
-        method: 'DELETE',
-        headers: { 'Authorization': `Bearer ${token}` },
-      });
-
-      if (res.ok) {
-        setLocations(prev => prev.filter(loc => loc.id !== locationId));
-      } else {
-        const err = await res.json();
+      await apiFetch<unknown>(`/api/v1/locations/${locationId}`, { method: 'DELETE' });
+      setLocations(prev => prev.filter(loc => loc.id !== locationId));
+    } catch (err) {
+      if (err instanceof ApiError) {
         setLocationError(typeof err.detail === 'string' ? mapDeleteLocationErrorToSpanish(err.detail) : 'Error eliminando ubicación');
+      } else {
+        setLocationError('Error de conexión');
       }
-    } catch {
-      setLocationError('Error de conexión');
     }
   };
 
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
-    const token = (session as any)?.accessToken;
-    if (!token) return;
+    if (!session) return;
     setUserSaving(true);
     setUserError(null);
 
     try {
-      const res = await sessionAwareFetch(`${API_URL}/api/v1/user/`, {
+      const created = await apiFetch<User>('/api/v1/user/', {
         method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        json: {
           ...newUser,
           role: isAdmin ? newUser.role : 'operator',
-        }),
+        },
       });
-
-      if (res.ok) {
-        const created = await res.json();
-        setUsers(prev => [...prev, created]);
-        setShowNewUser(false);
-        setNewUser(emptyNewUser);
-      } else {
-        const err = await res.json();
+      setUsers(prev => [...prev, created]);
+      setShowNewUser(false);
+      setNewUser(emptyNewUser);
+    } catch (err) {
+      if (err instanceof ApiError) {
         setUserError(typeof err.detail === 'string' ? err.detail : 'Error creando usuario');
+      } else {
+        setUserError('Error de conexión');
       }
-    } catch {
-      setUserError('Error de conexión');
     } finally {
       setUserSaving(false);
     }
   };
 
   const isEditingSelf = editingUser !== null && session?.user?.id === String(editingUser.id);
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!session) return;
+
+    setPasswordError(null);
+    setPasswordChanged(false);
+
+    if (passwordForm.new_password !== passwordForm.confirm_password) {
+      setPasswordError('La nueva contraseña y su confirmación no coinciden');
+      return;
+    }
+    if (passwordForm.new_password.length < 8) {
+      setPasswordError('La nueva contraseña debe tener al menos 8 caracteres');
+      return;
+    }
+
+    setPasswordSaving(true);
+    try {
+      await apiFetch('/api/v1/user/me/password', {
+        method: 'PUT',
+        json: {
+          current_password: passwordForm.current_password,
+          new_password: passwordForm.new_password,
+        },
+      });
+
+      setPasswordChanged(true);
+      setPasswordForm({ current_password: '', new_password: '', confirm_password: '' });
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setPasswordError(typeof err.detail === 'string' ? err.detail : 'Error cambiando la contraseña');
+      } else {
+        setPasswordError('Error de conexión');
+      }
+    } finally {
+      setPasswordSaving(false);
+    }
+  };
 
   const openEditUser = (user: User) => {
     setEditingUser(user);
@@ -254,6 +276,7 @@ export default function SettingsPage() {
       last_name: user.last_name,
       role: user.role,
       is_active: user.is_active ? 'true' : 'false',
+      password: '',
     });
     setEditUserError(null);
   };
@@ -265,35 +288,33 @@ export default function SettingsPage() {
 
   const handleUpdateUser = async (e: React.FormEvent) => {
     e.preventDefault();
-    const token = (session as any)?.accessToken;
-    if (!token || !editingUser) return;
+    if (!session || !editingUser) return;
     setEditUserSaving(true);
     setEditUserError(null);
 
     try {
-      const res = await sessionAwareFetch(`${API_URL}/api/v1/user/${editingUser.id}`, {
+      const updated = await apiFetch<User>(`/api/v1/user/${editingUser.id}`, {
         method: 'PUT',
-        headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        json: {
           email: editUserForm.email,
           username: editUserForm.username,
           first_name: editUserForm.first_name,
           last_name: editUserForm.last_name,
           role: editUserForm.role,
           is_active: editUserForm.is_active === 'true',
-        }),
+          // Only sent when filled: an empty field means "leave it as is".
+          ...(editUserForm.password ? { password: editUserForm.password } : {}),
+        },
       });
 
-      if (res.ok) {
-        const updated: User = await res.json();
-        setUsers(prev => prev.map(u => u.id === updated.id ? updated : u));
-        closeEditUser();
-      } else {
-        const err = await res.json();
+      setUsers(prev => prev.map(u => u.id === updated.id ? updated : u));
+      closeEditUser();
+    } catch (err) {
+      if (err instanceof ApiError) {
         setEditUserError(typeof err.detail === 'string' ? err.detail : 'Error actualizando usuario');
+      } else {
+        setEditUserError('Error de conexión');
       }
-    } catch {
-      setEditUserError('Error de conexión');
     } finally {
       setEditUserSaving(false);
     }
@@ -301,24 +322,18 @@ export default function SettingsPage() {
 
   const handleDeleteUser = async (user: User) => {
     if (!confirm(`¿Seguro que deseas eliminar a ${user.first_name} ${user.last_name}? Esta acción no se puede deshacer.`)) return;
-    const token = (session as any)?.accessToken;
-    if (!token) return;
+    if (!session) return;
     setUserActionError(null);
 
     try {
-      const res = await sessionAwareFetch(`${API_URL}/api/v1/user/${user.id}`, {
-        method: 'DELETE',
-        headers: { 'Authorization': `Bearer ${token}` },
-      });
-
-      if (res.ok) {
-        setUsers(prev => prev.filter(u => u.id !== user.id));
-      } else {
-        const err = await res.json().catch(() => ({}));
+      await apiFetch<unknown>(`/api/v1/user/${user.id}`, { method: 'DELETE' });
+      setUsers(prev => prev.filter(u => u.id !== user.id));
+    } catch (err) {
+      if (err instanceof ApiError) {
         setUserActionError(typeof err.detail === 'string' ? err.detail : 'Error eliminando usuario');
+      } else {
+        setUserActionError('Error de conexión');
       }
-    } catch {
-      setUserActionError('Error de conexión');
     }
   };
 
@@ -346,27 +361,107 @@ export default function SettingsPage() {
       <div className="bg-white shadow">
         <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
           <h1 className="text-3xl font-bold text-gray-900">Configuración</h1>
-          <p className="text-gray-600">Gestiona ubicaciones y usuarios del sistema</p>
+          <p className="text-gray-600">
+            {manageUsers
+              ? 'Gestiona ubicaciones y usuarios del sistema'
+              : 'Gestiona tu contraseña y tus datos de acceso'}
+          </p>
         </div>
       </div>
 
       <main className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
         {/* Tabs */}
         <div className="flex space-x-1 mb-6">
+          {manageUsers && (
+            <>
+              <Button
+                variant={activeTab === 'locations' ? 'default' : 'outline'}
+                onClick={() => setActiveTab('locations')}
+              >
+                <MapPin className="mr-2 h-4 w-4" />
+                Ubicaciones
+              </Button>
+              <Button
+                variant={activeTab === 'users' ? 'default' : 'outline'}
+                onClick={() => setActiveTab('users')}
+              >
+                Usuarios
+              </Button>
+            </>
+          )}
           <Button
-            variant={activeTab === 'locations' ? 'default' : 'outline'}
-            onClick={() => setActiveTab('locations')}
+            variant={activeTab === 'account' ? 'default' : 'outline'}
+            onClick={() => setActiveTab('account')}
           >
-            <MapPin className="mr-2 h-4 w-4" />
-            Ubicaciones
-          </Button>
-          <Button
-            variant={activeTab === 'users' ? 'default' : 'outline'}
-            onClick={() => setActiveTab('users')}
-          >
-            Usuarios
+            <KeyRound className="mr-2 h-4 w-4" />
+            Mi cuenta
           </Button>
         </div>
+
+        {/* Mi cuenta */}
+        {activeTab === 'account' && (
+          <div className="max-w-xl">
+            <Card>
+              <CardHeader>
+                <CardTitle>Cambiar contraseña</CardTitle>
+                <CardDescription>
+                  Necesitas tu contraseña actual para cambiarla. Al cambiarla, tu sesión actual sigue
+                  activa.
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
+                <form onSubmit={handleChangePassword} className="space-y-4">
+                  {passwordError && (
+                    <div className="p-3 bg-red-50 text-red-700 rounded-lg text-sm">{passwordError}</div>
+                  )}
+                  {passwordChanged && (
+                    <div className="p-3 bg-green-50 text-green-700 rounded-lg text-sm">
+                      Contraseña actualizada correctamente.
+                    </div>
+                  )}
+                  <div>
+                    <Label htmlFor="current_password">Contraseña actual *</Label>
+                    <Input
+                      id="current_password"
+                      type="password"
+                      autoComplete="current-password"
+                      value={passwordForm.current_password}
+                      onChange={(e) => setPasswordForm(prev => ({ ...prev, current_password: e.target.value }))}
+                      required
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="new_password">Nueva contraseña *</Label>
+                    <Input
+                      id="new_password"
+                      type="password"
+                      autoComplete="new-password"
+                      value={passwordForm.new_password}
+                      onChange={(e) => setPasswordForm(prev => ({ ...prev, new_password: e.target.value }))}
+                      required
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="confirm_password">Confirmar nueva contraseña *</Label>
+                    <Input
+                      id="confirm_password"
+                      type="password"
+                      autoComplete="new-password"
+                      value={passwordForm.confirm_password}
+                      onChange={(e) => setPasswordForm(prev => ({ ...prev, confirm_password: e.target.value }))}
+                      required
+                    />
+                  </div>
+                  <div className="flex justify-end">
+                    <Button type="submit" disabled={passwordSaving}>
+                      {passwordSaving ? 'Guardando...' : 'Cambiar contraseña'}
+                    </Button>
+                  </div>
+                </form>
+              </CardContent>
+            </Card>
+          </div>
+        )}
 
         {/* Ubicaciones */}
         {activeTab === 'locations' && (
@@ -480,16 +575,21 @@ export default function SettingsPage() {
                               </div>
                             ) : (
                               <div className="flex space-x-2">
-                                <Button variant="outline" size="sm" onClick={() => {
-                                  setEditingLocation(location.id);
-                                  setEditForm({ name: location.name, address: location.address || '' });
-                                  setLocationError(null);
-                                }}>
+                                <Button variant="outline" size="sm"
+                                  aria-label={`Editar ${location.name}`}
+                                  onClick={() => {
+                                    setEditingLocation(location.id);
+                                    setEditForm({ name: location.name, address: location.address || '' });
+                                    setLocationError(null);
+                                  }}>
                                   <Edit className="h-4 w-4" />
                                 </Button>
-                                <Button 
-                                  variant="outline" 
+                                <Button
+                                  variant="outline"
                                   size="sm"
+                                  aria-label={`Eliminar ${location.name}`}
+                                  disabled={!deleteLocation}
+                                  title={deleteLocation ? undefined : 'Solo un administrador puede eliminar ubicaciones'}
                                   onClick={() => handleDeleteLocation(location.id)}
                                 >
                                   <Trash2 className="h-4 w-4" />
@@ -708,35 +808,6 @@ export default function SettingsPage() {
             </Card>
           </div>
         )}
-
-        {/* Credenciales Demo */}
-        <Card className="mt-8">
-          <CardHeader>
-            <CardTitle>Credenciales Demo</CardTitle>
-            <CardDescription>Usuarios de demostración para testing</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="space-y-2">
-                <h4 className="font-medium">Administrador</h4>
-                <p className="text-sm text-gray-600">Email: admin@thunderoll.com</p>
-                <p className="text-sm text-gray-600">Password: admin123</p>
-              </div>
-              
-              <div className="space-y-2">
-                <h4 className="font-medium">Manager</h4>
-                <p className="text-sm text-gray-600">Email: manager@thunderoll.com</p>
-                <p className="text-sm text-gray-600">Password: manager123</p>
-              </div>
-              
-              <div className="space-y-2">
-                <h4 className="font-medium">Operativo</h4>
-                <p className="text-sm text-gray-600">Email: operator@thunderoll.com</p>
-                <p className="text-sm text-gray-600">Password: operator123</p>
-              </div>
-            </div>
-          </CardContent>
-        </Card>
       </main>
 
       {/* Editar Usuario */}
@@ -820,6 +891,20 @@ export default function SettingsPage() {
                     <SelectItem value="false">Inactivo</SelectItem>
                   </SelectContent>
                 </Select>
+              </div>
+              <div className="md:col-span-2">
+                <Label htmlFor="edit_user_password">Nueva contraseña</Label>
+                <Input
+                  id="edit_user_password"
+                  type="password"
+                  autoComplete="new-password"
+                  value={editUserForm.password}
+                  onChange={(e) => setEditUserForm(prev => ({ ...prev, password: e.target.value }))}
+                  placeholder="Dejar vacío para no cambiarla (mínimo 8 caracteres)"
+                />
+                <p className="text-xs text-gray-500 mt-1">
+                  Restablece la contraseña de este usuario. Se guarda cifrada y no se muestra de nuevo.
+                </p>
               </div>
             </div>
 

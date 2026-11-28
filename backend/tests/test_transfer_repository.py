@@ -1,15 +1,15 @@
 """Unit tests for TransferRepository."""
 
-import pytest
 from unittest.mock import MagicMock
-from app.repositories.transfer_repository import TransferRepository
-from app.models.models import Transfer, TransferStatus
-from app.schemas.transfer import TransferCreate, TransferFilters, TransferUpdate
 
+from app.models.models import Transfer, TransferStatus
+from app.repositories.transfer_repository import TransferRepository
+from app.schemas.transfer import TransferCreate, TransferFilters, TransferUpdate
 
 # ---------------------------------------------------------------------------
 # get_transfers
 # ---------------------------------------------------------------------------
+
 
 def test_get_transfers_no_filters():
     """Returns paginated transfers without filters."""
@@ -35,6 +35,7 @@ def test_get_transfers_with_status_filter():
 # get_transfer
 # ---------------------------------------------------------------------------
 
+
 def test_get_transfer_found():
     """Returns transfer when ID exists."""
     mock_db = MagicMock()
@@ -58,10 +59,11 @@ def test_get_transfer_not_found():
 # create_transfer
 # ---------------------------------------------------------------------------
 
+
 def test_create_transfer_success():
     """Creates a transfer and commits."""
     mock_db = MagicMock()
-    transfer_data = TransferCreate(unit_id=1)
+    transfer_data = TransferCreate(unit_id=1, destination_location_id=2)
 
     result = TransferRepository.create_transfer(mock_db, transfer_data)
 
@@ -76,7 +78,7 @@ def test_create_transfer_does_not_null_dispatched_at():
     otherwise it overrides the DB server_default=func.now().
     """
     mock_db = MagicMock()
-    transfer_data = TransferCreate(unit_id=1)
+    transfer_data = TransferCreate(unit_id=1, destination_location_id=2)
 
     TransferRepository.create_transfer(mock_db, transfer_data)
 
@@ -85,21 +87,57 @@ def test_create_transfer_does_not_null_dispatched_at():
 
 
 def test_create_transfer_keeps_provided_dispatched_at():
-    """When dispatched_at is provided explicitly, it must be kept."""
-    from datetime import datetime, UTC
+    """The dispatch moment is written by the server, never by a client:
+    the row must not carry a null dispatched_at that would override the
+    DB default.
+    """
     mock_db = MagicMock()
-    provided_at = datetime.now(UTC)
-    transfer_data = TransferCreate(unit_id=1, dispatched_at=provided_at)
+    transfer_data = TransferCreate(unit_id=1, destination_location_id=2)
 
     TransferRepository.create_transfer(mock_db, transfer_data)
 
     created_transfer = mock_db.add.call_args[0][0]
-    assert created_transfer.dispatched_at == provided_at
+    assert "dispatched_at" not in created_transfer.__dict__
+
+
+def test_build_transfer_does_not_write_to_the_database():
+    """build_transfer only builds the row: the caller decides when it is
+    written, so a unit and its transfer can share one transaction.
+    """
+    transfer = TransferRepository.build_transfer(
+        unit_id=1,
+        status=TransferStatus.PENDING,
+        origin_location_id=2,
+        destination_location_id=3,
+        dispatched_by_id=4,
+    )
+
+    assert transfer.unit_id == 1
+    assert transfer.status == TransferStatus.PENDING
+    assert transfer.origin_location_id == 2
+    assert transfer.destination_location_id == 3
+    assert transfer.dispatched_by_id == 4
+    assert transfer.dispatched_at is not None
+
+
+def test_build_transfer_defaults_dispatched_at():
+    """Regression: dispatched_at must default to now(), never stay None,
+    since this Transfer() is a plain in-memory object with no way for the
+    DB server_default to apply once a value (even None) is already set.
+    """
+    transfer = TransferRepository.build_transfer(
+        unit_id=1,
+        status=TransferStatus.PENDING,
+        dispatched_by_id=2,
+    )
+
+    assert transfer.dispatched_at is not None
 
 
 # ---------------------------------------------------------------------------
 # update_transfer
 # ---------------------------------------------------------------------------
+
 
 def test_update_transfer_success():
     """Updates transfer fields."""
@@ -118,6 +156,7 @@ def test_update_transfer_success():
 # delete_transfer
 # ---------------------------------------------------------------------------
 
+
 def test_delete_transfer_success():
     """Deletes transfer and commits."""
     mock_db = MagicMock()
@@ -133,6 +172,7 @@ def test_delete_transfer_success():
 # count_transfers
 # ---------------------------------------------------------------------------
 
+
 def test_count_transfers():
     """Returns total transfer count."""
     mock_db = MagicMock()
@@ -146,13 +186,17 @@ def test_count_transfers():
 # create_unit_transfer
 # ---------------------------------------------------------------------------
 
+
 def test_create_unit_transfer_success():
     """Creates a unit transfer record with all fields."""
     mock_db = MagicMock()
 
     result = TransferRepository.create_unit_transfer(
-        mock_db, unit_id=1, dispatched_by_id=2,
-        origin_location_id=3, destination_location_id=4,
+        mock_db,
+        unit_id=1,
+        dispatched_by_id=2,
+        origin_location_id=3,
+        destination_location_id=4,
         status=TransferStatus.IN_TRANSIT,
     )
 
@@ -169,7 +213,9 @@ def test_create_unit_transfer_defaults_dispatched_at_when_missing():
     mock_db = MagicMock()
 
     result = TransferRepository.create_unit_transfer(
-        mock_db, unit_id=1, dispatched_by_id=2,
+        mock_db,
+        unit_id=1,
+        dispatched_by_id=2,
         status=TransferStatus.PENDING,
     )
 
@@ -179,6 +225,7 @@ def test_create_unit_transfer_defaults_dispatched_at_when_missing():
 # ---------------------------------------------------------------------------
 # get_active_transfer_by_unit
 # ---------------------------------------------------------------------------
+
 
 def test_get_active_transfer_by_unit_found():
     """Returns active transfer for a unit."""

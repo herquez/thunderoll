@@ -1,25 +1,43 @@
-
-import os
 import json
-from datetime import datetime, UTC
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, status
+import logging
+import zipfile
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.orm import Session
-from typing import List, Optional
 
 from app.database.database import get_db
 from app.models import models, schemas
-from app.models.models import UserRole, UnitStatus, TransferStatus
+from app.models.models import TransferStatus, UnitStatus, UserRole
 from app.services.auth_service import require_role
+from app.services.color_mapping import normalize_color
 from app.services.import_parser import (
     CANONICAL_FIELDS,
     apply_manual_mapping,
-    excel_engine_for,
     parse_workbook,
 )
 from app.services.color_mapping import normalize_color
 from app.services.model_equivalence_service import resolve_internal_model
+from app.services.upload_service import (
+    ImportValidationError,
+    UnreadableFileError,
+    UploadError,
+    read_upload,
+    resolve_stored_path,
+    save_upload,
+    validate_filename,
+)
 
 router = APIRouter()
+
+logger = logging.getLogger(__name__)
+
+# Excepciones que significan "este archivo no se puede leer" (problema del
+# usuario que se resuelve con un 422) frente a cualquier otra cosa (que es un
+# fallo inesperado y se responde con un 500 genérico).
+FILE_READ_ERRORS = (zipfile.BadZipFile, UnicodeDecodeError, ValueError)
 
 # Persistence defaults for descriptive fields the supplier may omit. The parser
 # resolves frame/motor/color/model/brand; brand, color and model can be blank
@@ -29,7 +47,7 @@ DEFAULT_COLOR = "Sin especificar"
 DEFAULT_MODEL = "Sin especificar"
 
 
-def _parse_column_mapping(raw: Optional[str]) -> dict:
+def _parse_column_mapping(raw: str | None) -> dict:
     """Parse the optional manual column->field mapping sent on the upload form.
 
     Expects a JSON object like ``{"NO": "model", "Color": "color"}`` mapping a
@@ -40,8 +58,10 @@ def _parse_column_mapping(raw: Optional[str]) -> dict:
         return {}
     try:
         parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        raise HTTPException(status_code=400, detail="column_mapping must be valid JSON")
+    except json.JSONDecodeError as exc:
+        raise HTTPException(
+            status_code=400, detail="column_mapping must be valid JSON"
+        ) from exc
     if not isinstance(parsed, dict):
         raise HTTPException(
             status_code=400,
@@ -71,27 +91,80 @@ def _text_or_default(value, default: str) -> str:
     return text
 
 
-@router.get("/", response_model=List[schemas.Import])
+def _http_error(exc: UploadError) -> HTTPException:
+    """Translate a typed upload error into its HTTP response.
+
+    The message shown to the user is the one written for them; the cause is
+    never exposed.
+    """
+    return HTTPException(status_code=exc.status_code, detail=exc.user_message)
+
+
+def _internal_error(exc: Exception) -> HTTPException:
+    """Build the generic 500 for an unexpected failure.
+
+    The raw exception text never reaches the client: it goes to the server log
+    together with a request id that the user can quote when reporting the
+    problem.
+    """
+    request_id = uuid4().hex
+    logger.exception(
+        "Unexpected error while processing an import (request_id=%s)", request_id
+    )
+    return HTTPException(
+        status_code=500,
+        detail=(
+            "Error interno al procesar el archivo. Vuelve a intentarlo y, si "
+            f"el problema sigue, comparte esta referencia: {request_id}"
+        ),
+    )
+
+
+def _mark_failed(db: Session, import_record: models.Import, message: str) -> None:
+    """Mark the import as failed, keeping a safe note for the history."""
+    import_record.status = "failed"
+    import_record.notes = message
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Could not mark the import as failed")
+
+
+@router.get("/", response_model=list[schemas.Import])
 def get_imports(
     skip: int = 0,
     limit: int = 100,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(require_role([UserRole.ADMIN, UserRole.MANAGER]))
+    current_user: models.User = Depends(
+        require_role([UserRole.ADMIN, UserRole.MANAGER])
+    ),
 ):
-    imports = db.query(models.Import).order_by(models.Import.import_date.desc()) \
-                .offset(skip).limit(limit).all()
+    imports = (
+        db.query(models.Import)
+        .order_by(models.Import.import_date.desc())
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
     return imports
+
 
 @router.get("/{import_id}", response_model=schemas.Import)
 def get_import(
     import_id: int,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(require_role([UserRole.ADMIN, UserRole.MANAGER]))
+    current_user: models.User = Depends(
+        require_role([UserRole.ADMIN, UserRole.MANAGER])
+    ),
 ):
-    import_record = db.query(models.Import).filter(models.Import.id == import_id).first()
+    import_record = (
+        db.query(models.Import).filter(models.Import.id == import_id).first()
+    )
     if not import_record:
         raise HTTPException(status_code=404, detail="Import record not found")
     return import_record
+
 
 @router.get("/{import_id}/errors")
 def get_import_errors(
@@ -99,27 +172,46 @@ def get_import_errors(
     skip: int = 0,
     limit: int = 100,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(require_role([UserRole.ADMIN, UserRole.MANAGER]))
+    current_user: models.User = Depends(
+        require_role([UserRole.ADMIN, UserRole.MANAGER])
+    ),
 ):
-    errors = db.query(models.ImportError).filter(models.ImportError.import_id == import_id) \
-               .offset(skip).limit(limit).all()
+    errors = (
+        db.query(models.ImportError)
+        .filter(models.ImportError.import_id == import_id)
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
     return errors
 
+
 @router.post("/upload")
-async def upload_inventory_file(
+def upload_inventory_file(
     file: UploadFile = File(...),
-    batch_period: Optional[str] = Form(None),
-    product_type: Optional[str] = Form(None),
-    column_mapping: Optional[str] = Form(None),
+    batch_period: str | None = Form(None),
+    product_type: str | None = Form(None),
+    column_mapping: str | None = Form(None),
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(require_role([UserRole.ADMIN, UserRole.MANAGER]))
+    current_user: models.User = Depends(
+        require_role([UserRole.ADMIN, UserRole.MANAGER])
+    ),
 ):
-    # Validate file type
-    if not file.filename.endswith(('.xlsx', '.xls', '.csv')):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid file type. Only Excel (.xlsx, .xls) and CSV files are supported."
-        )
+    """Store an inventory file and import it.
+
+    The endpoint is deliberately **synchronous**: the heavy work (pandas +
+    sync SQLAlchemy) must not block the event loop, and FastAPI runs ``def``
+    endpoints in its threadpool.
+
+    The file is stored with a server-generated name (``uuid4`` + the validated
+    extension) inside a directory that no route serves; the name sent by the
+    client is kept only as metadata.
+    """
+    # The client-provided name is only metadata: it never touches the disk.
+    try:
+        original_name, extension = validate_filename(file.filename)
+    except UploadError as exc:
+        raise _http_error(exc) from exc
 
     # Batch metadata sent by the supplier outside the file (TR-06).
     batch_period = (batch_period or "").strip() or None
@@ -128,20 +220,23 @@ async def upload_inventory_file(
     # Optional user-confirmed column->field mapping that overrides auto-detection
     # (TR-07). Validated up front so a bad mapping fails before any persistence.
     manual_mapping = _parse_column_mapping(column_mapping)
-    
-    # Create uploads directory
-    os.makedirs("uploads", exist_ok=True)
-    
-    # Save file
-    file_path = f"uploads/{datetime.now().strftime('%Y%m%d_%H%M%S')}_{file.filename}"
-    with open(file_path, "wb") as buffer:
-        content = await file.read()
-        buffer.write(content)
-    
-    # Create import record
+
+    # Store the file, reading it in chunks: an oversized upload is cut off
+    # while it is being copied, not after it is fully in memory.
+    try:
+        file.file.seek(0)
+        stored_path = save_upload(file.file, extension)
+    except UploadError as exc:
+        raise _http_error(exc) from exc
+    except Exception as exc:
+        error = _internal_error(exc)
+        raise error from exc
+
+    # Create import record. `filename` holds the stored file name (not a
+    # path); the server never sends the storage location to the client.
     import_record = models.Import(
-        filename=file_path,
-        original_filename=file.filename,
+        filename=stored_path.name,
+        original_filename=original_name,
         total_records=0,
         user_id=current_user.id,
         status="processing",
@@ -151,11 +246,11 @@ async def upload_inventory_file(
     db.add(import_record)
     db.commit()
     db.refresh(import_record)
-    
+
     # Process file
     try:
-        result = await process_inventory_file(
-            file_path,
+        result = process_inventory_file(
+            stored_path,
             import_record.id,
             db,
             batch_period=batch_period,
@@ -163,38 +258,41 @@ async def upload_inventory_file(
             column_mapping=manual_mapping,
             dispatched_by_id=current_user.id,
         )
-        
+
         # Update import record
         import_record.total_records = result["total_records"]
         import_record.successful_imports = result["successful_imports"]
         import_record.failed_imports = result["failed_imports"]
         import_record.status = "completed"
         import_record.completed_at = datetime.now(UTC)
-        
+
         db.commit()
-        
+
         return {
             "import_id": import_record.id,
             "message": f"File processed successfully. {result['successful_imports']} units imported, {result['failed_imports']} failed.",
             "total_records": result["total_records"],
             "successful_imports": result["successful_imports"],
-            "failed_imports": result["failed_imports"]
+            "failed_imports": result["failed_imports"],
         }
-        
-    except Exception as e:
-        import_record.status = "failed"
-        import_record.notes = str(e)
-        db.commit()
-        raise HTTPException(status_code=500, detail=f"Error processing file: {str(e)}")
 
-async def process_inventory_file(
-    file_path: str,
+    except UploadError as exc:
+        _mark_failed(db, import_record, exc.user_message)
+        raise _http_error(exc) from exc
+    except Exception as exc:
+        error = _internal_error(exc)
+        _mark_failed(db, import_record, error.detail)
+        raise error from exc
+
+
+def process_inventory_file(
+    file_path: Path,
     import_id: int,
     db: Session,
-    batch_period: Optional[str] = None,
-    product_type: Optional[str] = None,
-    column_mapping: Optional[dict] = None,
-    dispatched_by_id: Optional[int] = None,
+    batch_period: str | None = None,
+    product_type: str | None = None,
+    column_mapping: dict | None = None,
+    dispatched_by_id: int | None = None,
 ):
     """Process an uploaded inventory file and import units.
 
@@ -217,31 +315,47 @@ async def process_inventory_file(
     ``ImportError`` with their row number and raw data, without aborting the
     valid rows. ``dispatched_by_id`` is the authenticated user that owns the
     inbound transfers (no longer hardcoded).
+
+    Problems with the *file* are raised as typed errors (400/413/422) with a
+    message for the user; anything unexpected is left to the caller, which
+    turns it into a generic 500 with a request id.
     """
-    filename = os.path.basename(file_path)
+    filename = file_path.name
     try:
-        with open(file_path, "rb") as f:
-            content = f.read()
-        result = parse_workbook(content, filename)
-    except Exception as e:
-        raise Exception(f"Error reading file: {str(e)}")
+        result = parse_workbook(file_path, filename)
+    except UploadError:
+        raise
+    except FILE_READ_ERRORS as exc:
+        # The file itself is broken (not a valid xlsx/csv, bad encoding...):
+        # that is something the user can fix, so it is a 422 with a message.
+        raise UnreadableFileError(
+            "No se pudo leer el archivo. Verifica que sea un Excel (.xlsx, .xls) "
+            "o un CSV válido."
+        ) from exc
 
     # Apply the user-confirmed mapping (if any) over the auto-detected one.
     if column_mapping:
         apply_manual_mapping(result, column_mapping)
 
     if not result.tables:
-        raise Exception("No data rows found in file")
+        raise ImportValidationError("El archivo no contiene filas de datos.")
 
     # At least one sheet must expose an identifier column, otherwise we cannot
     # tell units apart (e.g. a no-header file mapped only positionally).
-    if not any(("frame" in t.field_map or "motor" in t.field_map) for t in result.tables):
-        raise Exception(
-            "No identifier columns found (expected a frame/chassis or motor/engine column)"
+    if not any(
+        ("frame" in t.field_map or "motor" in t.field_map) for t in result.tables
+    ):
+        raise ImportValidationError(
+            "No se encontró ninguna columna de identificador (chasis/frame o "
+            "motor/engine). Revisa el mapeo de columnas del archivo."
         )
 
     # Get or create default location
-    default_location = db.query(models.Location).filter(models.Location.name == "Almacén Principal").first()
+    default_location = (
+        db.query(models.Location)
+        .filter(models.Location.name == "Almacén Principal")
+        .first()
+    )
     if not default_location:
         default_location = models.Location(
             name="Almacén Principal",
@@ -277,33 +391,49 @@ async def process_inventory_file(
         # Translate the manufacturer model to the client's internal model when
         # an equivalence exists; otherwise keep the manufacturer name as-is so
         # the import never blocks (TR-05).
-        model_name = resolve_internal_model(db, manufacturer_model) or manufacturer_model
-        candidates.append({
-            "row_number": row_number,
-            "sheet": sheet_row.sheet,
-            "canonical": canonical,
-            "engine_number": motor or None,
-            "chassis_number": frame or None,
-            "model": model_name,
-            "brand": _text_or_default(canonical.get("brand"), DEFAULT_BRAND),
-            "color": normalize_color(
-                _text_or_default(canonical.get("color"), DEFAULT_COLOR)
-            ),
-        })
+        model_name = (
+            resolve_internal_model(db, manufacturer_model) or manufacturer_model
+        )
+        candidates.append(
+            {
+                "row_number": row_number,
+                "sheet": sheet_row.sheet,
+                "canonical": canonical,
+                "engine_number": motor or None,
+                "chassis_number": frame or None,
+                "model": model_name,
+                "brand": _text_or_default(canonical.get("brand"), DEFAULT_BRAND),
+                "color": normalize_color(
+                    _text_or_default(canonical.get("color"), DEFAULT_COLOR)
+                ),
+            }
+        )
 
     total_records = len(candidates)
 
     # --- Duplicate detection: one query for existing identifiers in the DB. ---
     engine_values = [c["engine_number"] for c in candidates if c["engine_number"]]
     chassis_values = [c["chassis_number"] for c in candidates if c["chassis_number"]]
-    existing_engines = {
-        e for (e,) in db.query(models.Unit.engine_number)
-        .filter(models.Unit.engine_number.in_(engine_values)).all()
-    } if engine_values else set()
-    existing_chassis = {
-        c for (c,) in db.query(models.Unit.chassis_number)
-        .filter(models.Unit.chassis_number.in_(chassis_values)).all()
-    } if chassis_values else set()
+    existing_engines = (
+        {
+            e
+            for (e,) in db.query(models.Unit.engine_number)
+            .filter(models.Unit.engine_number.in_(engine_values))
+            .all()
+        }
+        if engine_values
+        else set()
+    )
+    existing_chassis = (
+        {
+            c
+            for (c,) in db.query(models.Unit.chassis_number)
+            .filter(models.Unit.chassis_number.in_(chassis_values))
+            .all()
+        }
+        if chassis_values
+        else set()
+    )
 
     # --- Pass 2: validate each candidate and build the batch. ----------------
     seen_engines: set = set()
@@ -328,12 +458,14 @@ async def process_inventory_file(
 
         if dup_message:
             sheet_label = f"[{c['sheet']}] " if c["sheet"] else ""
-            error_records.append(models.ImportError(
-                import_id=import_id,
-                row_number=c["row_number"],
-                error_message=f"{sheet_label}{dup_message}",
-                raw_data=json.dumps(c["canonical"], default=str),
-            ))
+            error_records.append(
+                models.ImportError(
+                    import_id=import_id,
+                    row_number=c["row_number"],
+                    error_message=f"{sheet_label}{dup_message}",
+                    raw_data=json.dumps(c["canonical"], default=str),
+                )
+            )
             continue
 
         if engine_number is not None:
@@ -341,17 +473,19 @@ async def process_inventory_file(
         if chassis_number is not None:
             seen_chassis.add(chassis_number)
 
-        units.append(models.Unit(
-            engine_number=engine_number,
-            chassis_number=chassis_number,
-            model=c["model"],
-            brand=c["brand"],
-            color=c["color"],
-            batch_period=batch_period,
-            product_type=product_type,
-            current_location_id=default_location.id,
-            status=UnitStatus.AVAILABLE,
-        ))
+        units.append(
+            models.Unit(
+                engine_number=engine_number,
+                chassis_number=chassis_number,
+                model=c["model"],
+                brand=c["brand"],
+                color=c["color"],
+                batch_period=batch_period,
+                product_type=product_type,
+                current_location_id=default_location.id,
+                status=UnitStatus.AVAILABLE,
+            )
+        )
 
     # --- Persist the whole batch in a single transaction. --------------------
     # Valid units and their inbound transfers are inserted together; per-row
@@ -361,17 +495,19 @@ async def process_inventory_file(
         db.add_all(units)
         db.flush()  # assign unit IDs without ending the transaction
         now = datetime.now(UTC)
-        db.add_all([
-            models.Transfer(
-                unit_id=unit.id,
-                dispatched_by_id=dispatched_by_id,
-                destination_location_id=default_location.id,
-                status=TransferStatus.RECEIVED,
-                dispatched_at=now,
-                received_at=now,
-            )
-            for unit in units
-        ])
+        db.add_all(
+            [
+                models.Transfer(
+                    unit_id=unit.id,
+                    dispatched_by_id=dispatched_by_id,
+                    destination_location_id=default_location.id,
+                    status=TransferStatus.RECEIVED,
+                    dispatched_at=now,
+                    received_at=now,
+                )
+                for unit in units
+            ]
+        )
         db.add_all(error_records)
         db.commit()
     except Exception:
@@ -384,16 +520,19 @@ async def process_inventory_file(
         "failed_imports": len(error_records),
     }
 
+
 # Cap how many invalid rows the preview reports so a wholly-broken file does
 # not produce an unbounded payload.
 _MAX_INVALID_PREVIEW_ROWS = 100
 
 
 @router.post("/preview")
-async def preview_inventory_file(
+def preview_inventory_file(
     file: UploadFile = File(...),
-    column_mapping: Optional[str] = Form(None),
-    current_user: models.User = Depends(require_role([UserRole.ADMIN, UserRole.MANAGER]))
+    column_mapping: str | None = Form(None),
+    current_user: models.User = Depends(
+        require_role([UserRole.ADMIN, UserRole.MANAGER])
+    ),
 ):
     """Preview an uploaded file for assisted mapping, without persisting anything.
 
@@ -402,20 +541,27 @@ async def preview_inventory_file(
     identifier or duplicate frame/motor) so the user can fix issues before
     importing. An optional ``column_mapping`` (same JSON shape as ``/upload``)
     is applied so the user can preview the effect of a manual mapping (TR-07).
+
+    Synchronous on purpose: pandas runs in FastAPI's threadpool instead of
+    blocking the event loop.
     """
-    if not file.filename.endswith(('.xlsx', '.xls', '.csv')):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid file type. Only Excel (.xlsx, .xls) and CSV files are supported."
-        )
+    try:
+        original_name, _extension = validate_filename(file.filename)
+    except UploadError as exc:
+        raise _http_error(exc) from exc
 
     manual_mapping = _parse_column_mapping(column_mapping)
 
     try:
-        content = await file.read()
-        result = parse_workbook(content, file.filename)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Error reading file: {str(e)}")
+        # Read in chunks and stop as soon as the file is too big: an oversized
+        # file is never loaded whole.
+        file.file.seek(0)
+        content = read_upload(file.file)
+        result = parse_workbook(content, original_name)
+    except UploadError as exc:
+        raise _http_error(exc) from exc
+    except Exception as exc:
+        raise _internal_error(exc) from exc
 
     if manual_mapping:
         apply_manual_mapping(result, manual_mapping)
@@ -426,15 +572,19 @@ async def preview_inventory_file(
     for table in result.tables:
         detected_fields.update(table.field_map.keys())
         field_by_column = {col: fld for fld, col in table.field_map.items()}
-        sheets.append({
-            "sheet": table.sheet,
-            "has_header": table.has_header,
-            "columns": table.columns,
-            # Proposed mapping in both directions for convenience.
-            "column_mapping": {col: field_by_column.get(col) for col in table.columns},
-            "mapped_fields": table.field_map,
-            "rows": len(table.rows),
-        })
+        sheets.append(
+            {
+                "sheet": table.sheet,
+                "has_header": table.has_header,
+                "columns": table.columns,
+                # Proposed mapping in both directions for convenience.
+                "column_mapping": {
+                    col: field_by_column.get(col) for col in table.columns
+                },
+                "mapped_fields": table.field_map,
+                "rows": len(table.rows),
+            }
+        )
 
     # Single pass over every row: build the bounded preview and flag invalid rows.
     preview_data: list[dict] = []
@@ -458,12 +608,14 @@ async def preview_inventory_file(
         if reasons:
             invalid_count += 1
             if len(invalid_rows) < _MAX_INVALID_PREVIEW_ROWS:
-                invalid_rows.append({
-                    "sheet": sheet_row.sheet,
-                    "row": index,
-                    "reasons": reasons,
-                    "data": {k: str(v) for k, v in canonical.items()},
-                })
+                invalid_rows.append(
+                    {
+                        "sheet": sheet_row.sheet,
+                        "row": index,
+                        "reasons": reasons,
+                        "data": {k: str(v) for k, v in canonical.items()},
+                    }
+                )
             continue
 
         if len(preview_data) < 10:
@@ -471,7 +623,7 @@ async def preview_inventory_file(
 
     has_identifier = bool(detected_fields & {"frame", "motor"})
     return {
-        "filename": file.filename,
+        "filename": original_name,
         "sheets": sheets,
         "detected_fields": sorted(detected_fields),
         "preview_data": preview_data,
@@ -491,25 +643,35 @@ async def preview_inventory_file(
         },
     }
 
+
 @router.delete("/{import_id}")
 def delete_import(
     import_id: int,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(require_role([UserRole.ADMIN]))
+    current_user: models.User = Depends(require_role([UserRole.ADMIN])),
 ):
-    import_record = db.query(models.Import).filter(models.Import.id == import_id).first()
+    import_record = (
+        db.query(models.Import).filter(models.Import.id == import_id).first()
+    )
     if not import_record:
         raise HTTPException(status_code=404, detail="Import record not found")
-    
+
     # Delete associated errors
-    db.query(models.ImportError).filter(models.ImportError.import_id == import_id).delete()
-    
-    # Delete file if exists
-    if os.path.exists(import_record.filename):
-        os.remove(import_record.filename)
-    
+    db.query(models.ImportError).filter(
+        models.ImportError.import_id == import_id
+    ).delete()
+
+    # Delete the stored file, but only if it still lives inside the storage
+    # directory: a legacy row that points somewhere else is left alone.
+    stored_path = resolve_stored_path(import_record.filename)
+    if stored_path is not None and stored_path.is_file():
+        try:
+            stored_path.unlink()
+        except OSError:
+            logger.exception("Could not delete the stored file of the import")
+
     # Delete import record
     db.delete(import_record)
     db.commit()
-    
+
     return {"message": "Import record deleted successfully"}

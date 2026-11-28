@@ -1,16 +1,18 @@
 """Unit tests for UserService."""
 
-import pytest
 from unittest.mock import MagicMock, patch
+
+import pytest
 from fastapi import HTTPException
-from app.services.user_service import UserService
+
 from app.models.models import User, UserRole
 from app.schemas.user import UserCreate, UserUpdate
-
+from app.services.user_service import UserService
 
 # ---------------------------------------------------------------------------
 # create_user
 # ---------------------------------------------------------------------------
+
 
 @patch("app.services.user_service.UserRepository")
 @patch("app.services.user_service.get_password_hash")
@@ -133,6 +135,7 @@ def test_create_user_manager_cannot_create_manager(mock_repo):
 # ---------------------------------------------------------------------------
 # update_current_user
 # ---------------------------------------------------------------------------
+
 
 @patch("app.services.user_service.UserRepository")
 def test_update_current_user_success(mock_repo):

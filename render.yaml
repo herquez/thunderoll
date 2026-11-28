@@ -12,12 +12,33 @@ services:
       # Debe incluir ?sslmode=require.
       - key: DATABASE_URL
         sync: false
+      # La clave de firma de los JWT se gestiona en el dashboard (Environment),
+      # nunca en el blueprint: es un secreto que hay que poder rotar a mano.
       - key: SECRET_KEY
-        generateValue: true
+        sync: false
       - key: ALGORITHM
         value: HS256
+      # Vida del token de acceso, en minutos. Tiene que coincidir con el
+      # default del código (60): el blueprint pisa lo que haya en el
+      # dashboard, así que dejarlo en 30 hacía que producción corriera con
+      # tokens más cortos de lo previsto.
       - key: ACCESS_TOKEN_EXPIRE_MINUTES
-        value: "30"
+        value: "60"
+      # Vida del token de refresco, en días: es lo que permite renovar la
+      # sesión sin volver a pedir la contraseña.
+      - key: REFRESH_TOKEN_EXPIRE_DAYS
+        value: "7"
+      # Entorno: solo "development" agrega los orígenes de localhost a la
+      # lista de CORS. En producción valen FRONTEND_URL y ALLOWED_ORIGINS.
+      - key: ENV
+        value: production
+      # El rate limit keya por IP (ver app/core/client_ip.py). Detrás del
+      # balanceador de Render, la dirección de la conexión es la del proxy:
+      # sin resolver el X-Forwarded-For, todos los usuarios compartirían la
+      # misma cubeta. El default del código ya acepta el header desde las
+      # redes privadas (de donde se conecta el balanceador de Render); si
+      # hubiera que ajustarlo, se hace en el dashboard (Environment), no
+      # aquí: el blueprint pisa lo que esté en el dashboard.
       - key: FRONTEND_URL
         value: https://thunderoll.vercel.app
       - key: SMTP_HOST
@@ -26,7 +47,14 @@ services:
         value: "587"
       - key: SMTP_USER
         value: noreply@thunderoll.com
+      # La contraseña SMTP se gestiona en el dashboard (Environment), nunca en
+      # el blueprint: declararla aquí la sobreescribiría con un literal en
+      # cada deploy.
       - key: SMTP_PASSWORD
-        value: changeme
+        sync: false
       - key: SMTP_FROM
         value: noreply@thunderoll.com
+      # Contraseña inicial del admin bootstrap (solo aplica a una base vacía).
+      # Si no se define, el seed genera una aleatoria y la imprime una vez.
+      - key: BOOTSTRAP_ADMIN_PASSWORD
+        sync: false

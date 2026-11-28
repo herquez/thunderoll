@@ -1,15 +1,17 @@
 """Unit tests for UnitRepository."""
 
-import pytest
 from unittest.mock import MagicMock
-from app.repositories.unit_repository import UnitRepository
-from app.models.models import Unit, Location, UnitStatus
-from app.schemas.unit import UnitCreate, UnitFilters, UnitUpdate
 
+import pytest
+
+from app.models.models import Transfer, Unit, UnitStatus
+from app.repositories.unit_repository import UnitRepository
+from app.schemas.unit import UnitCreate, UnitFilters, UnitUpdate
 
 # ---------------------------------------------------------------------------
 # get_units
 # ---------------------------------------------------------------------------
+
 
 def test_get_units_no_filters():
     """Returns paginated units, ordered newest-first, excluding sold units by default."""
@@ -45,6 +47,7 @@ def test_get_units_with_search_filter():
 # count_units
 # ---------------------------------------------------------------------------
 
+
 def test_count_units_no_filters():
     """Counts all units without filters."""
     mock_db = MagicMock()
@@ -69,6 +72,7 @@ def test_count_units_with_filters():
 # get_unit
 # ---------------------------------------------------------------------------
 
+
 def test_get_unit_found():
     """Returns unit with location eager-loaded."""
     mock_db = MagicMock()
@@ -92,6 +96,7 @@ def test_get_unit_not_found():
 # get_by_engine_or_chassis
 # ---------------------------------------------------------------------------
 
+
 def test_get_by_engine_or_chassis_found():
     """Returns unit matching engine number."""
     mock_db = MagicMock()
@@ -113,12 +118,16 @@ def test_get_by_engine_or_chassis_both_none():
 # create_unit
 # ---------------------------------------------------------------------------
 
+
 def test_create_unit_success():
     """Creates a unit and returns it with eager-loaded relations."""
     mock_db = MagicMock()
     unit_data = UnitCreate(
-        model="TR", brand="Thunderoll", color="Red",
-        current_location_id=1, engine_number="ENG1",
+        model="TR",
+        brand="Thunderoll",
+        color="Red",
+        current_location_id=1,
+        engine_number="ENG1",
     )
     mock_unit = Unit(id=1, model="TR")
     mock_db.query.return_value.options.return_value.filter.return_value.one_or_none.return_value = mock_unit
@@ -134,8 +143,11 @@ def test_create_unit_missing_location():
     """Raises ValueError when current_location_id is None."""
     mock_db = MagicMock()
     unit_data = UnitCreate(
-        model="TR", brand="Thunderoll", color="Red",
-        current_location_id=1, engine_number="ENG1",
+        model="TR",
+        brand="Thunderoll",
+        color="Red",
+        current_location_id=1,
+        engine_number="ENG1",
     )
     unit_data.current_location_id = None
 
@@ -146,6 +158,7 @@ def test_create_unit_missing_location():
 # ---------------------------------------------------------------------------
 # update_unit
 # ---------------------------------------------------------------------------
+
 
 def test_update_unit_success():
     """Updates unit fields and returns refreshed unit."""
@@ -165,19 +178,36 @@ def test_update_unit_success():
 # delete_unit
 # ---------------------------------------------------------------------------
 
-def test_delete_unit_cascades_transfers():
-    """Deletes unit and its transfers, then commits."""
+
+def test_delete_unit_keeps_the_transfers():
+    """The unit row is deleted, but its transfers are not: the trail of a
+    unit is what makes the inventory trustworthy, and the service refuses
+    to delete a unit that has history.
+    """
     mock_db = MagicMock()
 
     UnitRepository.delete_unit(mock_db, 1)
 
-    assert mock_db.query.call_count >= 2
+    queried = [call.args[0] for call in mock_db.query.call_args_list]
+    assert Transfer not in queried
+    assert Unit in queried
     mock_db.commit.assert_called_once()
+
+
+def test_count_transfers_for_unit():
+    """Counts how many transfers the unit has in its history."""
+    mock_db = MagicMock()
+    mock_db.query.return_value.filter.return_value.count.return_value = 4
+
+    result = UnitRepository.count_transfers_for_unit(mock_db, 1)
+
+    assert result == 4
 
 
 # ---------------------------------------------------------------------------
 # get_stats
 # ---------------------------------------------------------------------------
+
 
 def test_get_stats():
     """Returns stats dict with expected keys."""
